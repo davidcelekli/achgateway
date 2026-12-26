@@ -7,13 +7,17 @@ package notify
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/moov-io/ach"
 	"github.com/moov-io/achgateway/internal/service"
+	"github.com/moov-io/base/log"
 
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/require"
@@ -52,6 +56,71 @@ func TestSlack(t *testing.T) {
 
 	if err := slack.Critical(ctx, msg); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSlack__Status(t *testing.T) {
+	tests := []struct {
+		status  int
+		wantErr string
+	}{
+		{status: http.StatusOK},
+		{status: http.StatusNoContent},
+		{status: http.StatusMultipleChoices, wantErr: "status 300"},
+		{status: http.StatusNotFound, wantErr: "status 404"},
+		{status: http.StatusTooManyRequests, wantErr: "status 429"},
+		{status: http.StatusInternalServerError, wantErr: "status 500"},
+	}
+	retries := map[string]*service.NotificationRetries{
+		"without retry": nil,
+		"with retry":    {Interval: time.Millisecond, MaxRetries: 3},
+	}
+
+	for _, test := range tests {
+		for name, retryConfig := range retries {
+			t.Run(fmt.Sprintf("%d %s", test.status, name), func(t *testing.T) {
+				var requests atomic.Int32
+				svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					w.WriteHeader(test.status)
+				}))
+				t.Cleanup(svc.Close)
+
+				slack, err := NewSlack(&service.Slack{ID: "testing", WebhookURL: svc.URL + "/webhook"})
+				require.NoError(t, err)
+
+				buf, logger := log.NewBufferLogger()
+				sender := &MultiSender{
+					logger:      logger,
+					senders:     []Sender{slack},
+					retryConfig: retryConfig,
+				}
+				msg := &Message{
+					Direction: Upload,
+					Filename:  "20200529-152259.ach",
+					File:      ach.NewFile(),
+				}
+
+				infoErr := sender.Info(context.Background(), msg)
+				criticalErr := sender.Critical(context.Background(), msg)
+				require.Equal(t, int32(2), requests.Load()) // a refused message is not sent again
+
+				if test.wantErr == "" {
+					require.NoError(t, infoErr)
+					require.NoError(t, criticalErr)
+					require.Contains(t, buf.String(), "sent 1 info notifications to Slack")
+					require.Contains(t, buf.String(), "sent 1 critical notifications to Slack")
+					return
+				}
+
+				for _, err := range []error{infoErr, criticalErr} {
+					require.ErrorContains(t, err, test.wantErr)
+					require.NotContains(t, err.Error(), svc.Listener.Addr().String())
+					require.NotContains(t, err.Error(), "/webhook")
+				}
+				require.NotContains(t, buf.String(), "sent 1")
+			})
+		}
 	}
 }
 

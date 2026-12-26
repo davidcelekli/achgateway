@@ -109,5 +109,8 @@ func (s *Slack) send(ctx context.Context, msg string) error {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("slack webhook returned status %d", resp.StatusCode)
+	}
 	return nil
 }
